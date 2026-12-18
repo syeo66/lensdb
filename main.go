@@ -2557,7 +2557,7 @@ func makeDownloadHandler(db *sql.DB, protonDrive string) http.HandlerFunc {
 
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, protonDrive, "filesystem", "download", "-f", "replace", remotePath, dir)
+		cmd := exec.CommandContext(ctx, protonDrive, "filesystem", "download", "-f", "remove", remotePath, dir)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			log.Printf("Proton Drive download of %s failed: %v: %s", remotePath, err, strings.TrimSpace(string(out)))
 			http.Error(w, "Download from Proton Drive failed (is the proton-drive CLI installed and logged in? See the server log)", http.StatusBadGateway)
