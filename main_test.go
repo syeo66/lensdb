@@ -242,6 +242,91 @@ func TestImageHandlerOnlyServesIndexed(t *testing.T) {
 	}
 }
 
+func TestProtonRemotePath(t *testing.T) {
+	for local, want := range map[string]string{
+		"/Users/x/Library/CloudStorage/ProtonDrive-x@example.com-folder/Photos/2026/a.jpg": "/my-files/Photos/2026/a.jpg",
+		"/Users/x/Library/CloudStorage/ProtonDrive-x@example.com-folder/Photos/a b/c.jpg":  "/my-files/Photos/a b/c.jpg",
+		"/Users/x/Pictures/a.jpg": "",
+		"/Users/x/Library/CloudStorage/ProtonDrive-x@example.com-folder": "",
+	} {
+		got, ok := protonRemotePath(local)
+		if got != want || ok != (want != "") {
+			t.Errorf("protonRemotePath(%q) = %q, %v; want %q", local, got, ok, want)
+		}
+	}
+}
+
+func TestDownloadHandler(t *testing.T) {
+	db, _ := newTestDB(t)
+	dir := t.TempDir()
+
+	// Fake CLI: "filesystem download -f replace <remote> <dir>" writes <dir>/<basename>.
+	cli := filepath.Join(dir, "proton-drive")
+	script := "#!/bin/sh\n" +
+		"[ \"$1 $2 $3 $4\" = 'filesystem download -f replace' ] || exit 2\n" +
+		"echo \"$5\" > \"$6/$(basename \"$5\")\"\n"
+	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inProton := filepath.Join(dir, "ProtonDrive-x@example.com-folder", "Photos", "a b.jpg")
+	local := filepath.Join(dir, "local.jpg")
+	unindexed := filepath.Join(dir, "ProtonDrive-x@example.com-folder", "Photos", "other.jpg")
+	for i, p := range []string{inProton, local} {
+		if err := storeImageDescription(db, p, "x", "test", testEmbedding(i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	get := func(handler http.HandlerFunc, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest("GET", "/download?path="+url.QueryEscape(path), nil))
+		return rec
+	}
+
+	handler := makeDownloadHandler(db, cli)
+	rec := get(handler, inProton)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), "/my-files/Photos/a b.jpg"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") || !strings.Contains(cd, "a b.jpg") {
+		t.Errorf("Content-Disposition = %q", cd)
+	}
+
+	for path, want := range map[string]int{
+		local:         http.StatusNotFound, // indexed, but not in Proton Drive
+		unindexed:     http.StatusNotFound, // in Proton Drive's folder, but not indexed
+		"/etc/passwd": http.StatusNotFound,
+		"":            http.StatusBadRequest,
+	} {
+		if rec := get(handler, path); rec.Code != want {
+			t.Errorf("GET %q: status %d, want %d", path, rec.Code, want)
+		}
+	}
+
+	if rec := get(makeDownloadHandler(db, filepath.Join(dir, "missing")), inProton); rec.Code != http.StatusBadGateway {
+		t.Errorf("missing CLI: status %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+}
+
+func TestResultsShowDownloadOnlyForProton(t *testing.T) {
+	rec := httptest.NewRecorder()
+	renderResults(rec, []SearchResult{
+		{Filename: "a.jpg", Path: "/Users/x/Library/CloudStorage/ProtonDrive-x-folder/Photos/a.jpg"},
+		{Filename: "b.jpg", Path: "/Users/x/Pictures/b.jpg"},
+	})
+	body := rec.Body.String()
+	if n := strings.Count(body, `class="download-link"`); n != 1 {
+		t.Errorf("%d download links, want 1:\n%s", n, body)
+	}
+	if !strings.Contains(body, `href="/download?path=%2fUsers%2fx%2f`) && !strings.Contains(body, `href="/download?path=%2FUsers%2Fx%2F`) {
+		t.Errorf("download href missing:\n%s", body)
+	}
+}
+
 func TestCleanupDatabase(t *testing.T) {
 	db, _ := newTestDB(t)
 	dir := t.TempDir()

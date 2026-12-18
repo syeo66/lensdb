@@ -98,6 +98,12 @@ Open `http://localhost:8080` (or your specified port) to search interactively. E
 
 The server listens on `localhost` only by default. Full-size images are served only for paths that are indexed in the database.
 
+#### Downloading originals from Proton Drive
+
+Results for files inside the local Proton Drive folder (`~/Library/CloudStorage/ProtonDrive-…-folder/…`) get a "Download" link. The server fetches the original with the [Proton Drive CLI](https://proton.me/download/drive/cli/index.html) (`proton-drive filesystem download`) and sends it to the browser as an attachment. Local path `…/ProtonDrive-…-folder/Photos/x.jpg` becomes `/my-files/Photos/x.jpg` in Proton Drive. As with `/image/`, only indexed paths can be downloaded.
+
+The CLI must be executable and logged in (`proton-drive auth login`). It is looked up at `~/bin/proton-drive`; use `-proton-drive` or `PROTON_DRIVE_BIN` to point elsewhere.
+
 ### Reindexing
 
 Rebuild the vector and full-text search indexes from the descriptions already stored in the database. Useful after switching embedding models or when the indexes become out of sync:
@@ -168,6 +174,7 @@ Flags can go before or after the image folder. Command-line flags override envir
 - `-web`: Start web interface for interactive searching
 - `-port`: Port for web interface (default: `8080`)
 - `-host`: Interface for the web server to listen on (default: `localhost`; use `0.0.0.0` for network access)
+- `-proton-drive`: Proton Drive CLI used for the web interface's download links (env: `PROTON_DRIVE_BIN`, default: `~/bin/proton-drive`)
 - `-reindex`: Rebuild vector and full-text search indexes from existing descriptions
 - `-index-photos`: Add photos missing from the photo index, using the stored thumbnails
 - `-cleanup`: Remove database entries for image files that no longer exist on disk

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
@@ -16,10 +17,12 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -165,6 +168,7 @@ func main() {
 	var replace bool
 	var refresh bool
 	var indexPhotos bool
+	var protonDrive string
 
 	// Get default database path in home directory
 	homeDir, err := os.UserHomeDir()
@@ -190,6 +194,8 @@ func main() {
 	flag.StringVar(&pathFilter, "path", "", "Restrict search/similar results to images within this directory path")
 	flag.BoolVar(&replace, "replace", false, "Re-process and overwrite descriptions for images already in the database")
 	flag.BoolVar(&refresh, "refresh", false, "Re-process only images whose description came from a different vision model or an older prompt (can be interrupted and resumed)")
+
+	flag.StringVar(&protonDrive, "proton-drive", "", "Proton Drive CLI used by the web interface's download links (or set PROTON_DRIVE_BIN env var, default: ~/bin/proton-drive)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: lensdb [flags] [image-folder]\n\n")
@@ -231,7 +237,7 @@ func main() {
 		}
 
 		fmt.Fprintf(os.Stderr, "\nWeb server:\n")
-		for _, name := range []string{"host", "port"} {
+		for _, name := range []string{"host", "port", "proton-drive"} {
 			f := flag.Lookup(name)
 			fmt.Fprintf(os.Stderr, "  -%s\t%s\n", f.Name, f.Usage)
 		}
@@ -248,6 +254,13 @@ func main() {
 		if !strings.HasSuffix(pathFilter, string(filepath.Separator)) {
 			pathFilter += string(filepath.Separator)
 		}
+	}
+
+	if protonDrive == "" {
+		protonDrive = os.Getenv("PROTON_DRIVE_BIN")
+	}
+	if protonDrive == "" {
+		protonDrive = filepath.Join(homeDir, "bin", "proton-drive")
 	}
 
 	// Get Ollama URL from environment if not provided
@@ -307,7 +320,7 @@ func main() {
 		}
 
 		fmt.Printf("Starting web server on http://%s\n", net.JoinHostPort(host, strconv.Itoa(port)))
-		startWebServer(db, ollamaURL, embeddingModel, host, port, pathFilter)
+		startWebServer(db, ollamaURL, embeddingModel, host, port, pathFilter, protonDrive)
 		return
 	}
 
@@ -2104,11 +2117,12 @@ func reindexDatabase(db *sql.DB, ollamaURL, embeddingModel, visionModel string) 
 }
 
 // startWebServer starts the HTTP server for web interface
-func startWebServer(db *sql.DB, ollamaURL, embeddingModel, host string, port int, pathFilter string) {
+func startWebServer(db *sql.DB, ollamaURL, embeddingModel, host string, port int, pathFilter, protonDrive string) {
 	http.HandleFunc("/", handleIndex)
 	http.HandleFunc("/search", makeSearchHandler(db, ollamaURL, embeddingModel, pathFilter))
 	http.HandleFunc("/similar", makeSimilarHandler(db, ollamaURL, embeddingModel, pathFilter))
 	http.HandleFunc("/image/", makeImageHandler(db))
+	http.HandleFunc("/download", makeDownloadHandler(db, protonDrive))
 
 	log.Fatal(http.ListenAndServe(net.JoinHostPort(host, strconv.Itoa(port)), nil))
 }
@@ -2258,6 +2272,20 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
         .htmx-request.search-button {
             opacity: 0.7;
         }
+        .download-link {
+            display: inline-block;
+            padding: 5px 15px;
+            border: 1px solid #667eea;
+            border-radius: 15px;
+            color: #667eea;
+            font-size: 0.85em;
+            font-weight: 600;
+            text-decoration: none;
+        }
+        .download-link:hover {
+            background: #667eea;
+            color: white;
+        }
         .similar-button {
             margin-left: 10px;
             padding: 5px 15px;
@@ -2390,6 +2418,9 @@ var resultsTemplate = template.Must(template.New("results").Parse(`<div class="r
 			<div class="result-path">{{.Path}}</div>
 			<div class="result-description">{{.Description}}</div>
 			<div>
+				{{- if .DownloadHref}}
+				<a class="download-link" href="{{.DownloadHref}}">Download</a>
+				{{- end}}
 				<button class="similar-button" hx-post="/similar" hx-target="#results" hx-vals="{{.Vals}}">Find Similar</button>
 			</div>
 		</div>
@@ -2404,6 +2435,8 @@ func renderResults(w http.ResponseWriter, results []SearchResult) {
 		SearchResult
 		ImgSrc template.URL
 		Vals   string
+		// DownloadHref is empty for files that don't live in Proton Drive.
+		DownloadHref template.URL
 	}
 	views := make([]view, 0, len(results))
 	for _, r := range results {
@@ -2412,7 +2445,11 @@ func renderResults(w http.ResponseWriter, results []SearchResult) {
 			imgSrc = "data:image/jpeg;base64," + r.Thumbnail
 		}
 		vals, _ := json.Marshal(map[string]string{"path": r.Path})
-		views = append(views, view{SearchResult: r, ImgSrc: template.URL(imgSrc), Vals: string(vals)})
+		var downloadHref template.URL
+		if _, ok := protonRemotePath(r.Path); ok {
+			downloadHref = template.URL("/download?path=" + url.QueryEscape(r.Path))
+		}
+		views = append(views, view{SearchResult: r, ImgSrc: template.URL(imgSrc), Vals: string(vals), DownloadHref: downloadHref})
 	}
 	w.Header().Set("Content-Type", "text/html")
 	if err := resultsTemplate.Execute(w, views); err != nil {
@@ -2467,5 +2504,81 @@ func makeImageHandler(db *sql.DB) http.HandlerFunc {
 
 		w.Header().Set("Content-Type", contentType)
 		http.ServeFile(w, r, imagePath)
+	}
+}
+
+// protonDriveFolder matches the local sync folder of the Proton Drive app,
+// e.g. ~/Library/CloudStorage/ProtonDrive-name@example.com-folder.
+var protonDriveFolder = regexp.MustCompile(`^.*/ProtonDrive-[^/]+-folder/(.+)$`)
+
+// protonRemotePath maps a file inside the local Proton Drive folder to its path
+// in Proton Drive, as the proton-drive CLI addresses it.
+func protonRemotePath(localPath string) (string, bool) {
+	m := protonDriveFolder.FindStringSubmatch(filepath.Clean(localPath))
+	if m == nil {
+		return "", false
+	}
+	return "/my-files/" + m[1], true
+}
+
+// makeDownloadHandler creates a handler that fetches an indexed image from
+// Proton Drive with the proton-drive CLI and serves it as an attachment. Like
+// the image handler it only serves paths present in the database.
+func makeDownloadHandler(db *sql.DB, protonDrive string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		imagePath := r.URL.Query().Get("path")
+		if imagePath == "" {
+			http.Error(w, "Path parameter required", http.StatusBadRequest)
+			return
+		}
+
+		exists, err := imageExistsInDB(db, imagePath)
+		if err != nil {
+			http.Error(w, "Database error", http.StatusInternalServerError)
+			return
+		}
+		if !exists {
+			http.Error(w, "Image not found", http.StatusNotFound)
+			return
+		}
+
+		remotePath, ok := protonRemotePath(imagePath)
+		if !ok {
+			http.Error(w, "Image is not in Proton Drive", http.StatusNotFound)
+			return
+		}
+
+		dir, err := os.MkdirTemp("", "lensdb-download-")
+		if err != nil {
+			http.Error(w, "Could not create temporary folder", http.StatusInternalServerError)
+			return
+		}
+		defer os.RemoveAll(dir)
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, protonDrive, "filesystem", "download", "-f", "replace", remotePath, dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			log.Printf("Proton Drive download of %s failed: %v: %s", remotePath, err, strings.TrimSpace(string(out)))
+			http.Error(w, "Download from Proton Drive failed (is the proton-drive CLI installed and logged in? See the server log)", http.StatusBadGateway)
+			return
+		}
+
+		name := filepath.Base(imagePath)
+		f, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			log.Printf("Proton Drive download of %s produced no file: %v", remotePath, err)
+			http.Error(w, "Download from Proton Drive failed", http.StatusBadGateway)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			http.Error(w, "Download from Proton Drive failed", http.StatusBadGateway)
+			return
+		}
+
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+		http.ServeContent(w, r, name, info.ModTime(), f)
 	}
 }
