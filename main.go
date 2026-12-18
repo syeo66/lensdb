@@ -21,9 +21,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 	_ "github.com/mattn/go-sqlite3"
@@ -33,9 +36,37 @@ import (
 
 const anthropicAPIURL = "https://api.anthropic.com/v1/messages"
 
-// embeddingDimensions must match the model in use.
-// bge-m3 (default) produces 1024-dim vectors.
-const embeddingDimensions = 1024
+const anthropicModel = "claude-sonnet-4-5-20250929"
+
+const (
+	defaultVisionModel    = "qwen3.5:9b"
+	defaultEmbeddingModel = "bge-m3"
+
+	// embeddingDimensions is the vector size of a new database (bge-m3). The vec
+	// table is recreated with the right size when another model is used.
+	embeddingDimensions = 1024
+
+	// photoModel embeds photos and search queries into the same vector space, so
+	// photos can be searched and compared directly rather than by description.
+	photoModel      = "embeddinggemma-2"
+	photoDimensions = 768
+)
+
+// promptVersion is stored with every description. Bump it when descriptionPrompt
+// changes so that -refresh picks up images described with the old prompt.
+const promptVersion = "2"
+
+// descriptionPrompt asks for text that is useful to search. Statements about
+// absent things ("no people are visible") would match a search for "people",
+// and guesses about mood or era add noise to the embedding.
+const descriptionPrompt = `Describe this photograph so it can be found by searching. Write one plain paragraph of at most 120 words, without headings, lists or markdown.
+
+Cover the main subjects and what they are doing, the setting, notable objects, clothing, weather and light, whether the photo is colour or black and white, and the framing. Use specific, common words.
+
+Mention only things that are present. Never write that something is missing or not visible, such as "no people" or "no text". Quote text only where it is clearly readable. Name a place, person or brand only if readable text or an unmistakable landmark shows it. Do not guess the year, and do not interpret mood or meaning.`
+
+// ollamaClient has a generous timeout: it only has to stop requests that hang.
+var ollamaClient = &http.Client{Timeout: 10 * time.Minute}
 
 type ImageDescription struct {
 	Filename    string
@@ -83,12 +114,18 @@ type AnthropicResponse struct {
 }
 
 type OllamaEmbeddingRequest struct {
-	Model  string `json:"model"`
-	Prompt string `json:"prompt"`
+	Model   string         `json:"model"`
+	Input   []any          `json:"input"` // strings or imageInput
+	Options map[string]any `json:"options,omitempty"`
+}
+
+// imageInput is an image in an embedding request, base64-encoded.
+type imageInput struct {
+	Image string `json:"image"`
 }
 
 type OllamaEmbeddingResponse struct {
-	Embedding []float32 `json:"embedding"`
+	Embeddings [][]float32 `json:"embeddings"`
 }
 
 type OllamaChatMessage struct {
@@ -101,10 +138,13 @@ type OllamaChatRequest struct {
 	Model    string              `json:"model"`
 	Messages []OllamaChatMessage `json:"messages"`
 	Stream   bool                `json:"stream"`
+	Think    bool                `json:"think"`
+	Options  map[string]any      `json:"options,omitempty"`
 }
 
 type OllamaChatResponse struct {
-	Message OllamaChatMessage `json:"message"`
+	Message    OllamaChatMessage `json:"message"`
+	DoneReason string            `json:"done_reason"`
 }
 
 func main() {
@@ -123,6 +163,8 @@ func main() {
 	var cleanup bool
 	var pathFilter string
 	var replace bool
+	var refresh bool
+	var indexPhotos bool
 
 	// Get default database path in home directory
 	homeDir, err := os.UserHomeDir()
@@ -134,8 +176,8 @@ func main() {
 	flag.StringVar(&dbPath, "db", defaultDB, "Path to SQLite database file")
 	flag.StringVar(&apiKey, "api-key", "", "Anthropic API key (or set ANTHROPIC_API_KEY env var, only needed with -use-anthropic)")
 	flag.StringVar(&ollamaURL, "ollama-url", "", "Ollama server URL (or set OLLAMA_URL env var, default: http://localhost:11434)")
-	flag.StringVar(&embeddingModel, "embedding-model", "", "Ollama embedding model (or set OLLAMA_EMBEDDING_MODEL env var, default: bge-m3)")
-	flag.StringVar(&visionModel, "vision-model", "", "Ollama vision model for image descriptions (or set OLLAMA_VISION_MODEL env var, default: qwen3-vl:8b)")
+	flag.StringVar(&embeddingModel, "embedding-model", "", "Ollama embedding model (or set OLLAMA_EMBEDDING_MODEL env var, default: the model the database was indexed with, or bge-m3)")
+	flag.StringVar(&visionModel, "vision-model", "", "Ollama vision model for image descriptions (or set OLLAMA_VISION_MODEL env var, default: qwen3.5:9b)")
 	flag.BoolVar(&useAnthropic, "use-anthropic", false, "Use Anthropic Claude for image descriptions instead of Ollama vision model")
 	flag.StringVar(&searchQuery, "search", "", "Search for images by description (semantic search)")
 	flag.BoolVar(&webMode, "web", false, "Start web interface for searching images")
@@ -143,21 +185,23 @@ func main() {
 	flag.StringVar(&host, "host", "localhost", "Interface for the web server to listen on (use 0.0.0.0 to allow access from other machines)")
 	flag.StringVar(&similarImage, "similar", "", "Find images similar to the given image path")
 	flag.BoolVar(&reindex, "reindex", false, "Rebuild the vector and full-text search indexes from existing descriptions")
+	flag.BoolVar(&indexPhotos, "index-photos", false, "Add photos missing from the photo index, using the stored thumbnails (also done after processing a folder)")
 	flag.BoolVar(&cleanup, "cleanup", false, "Remove database entries for image files that no longer exist on disk")
 	flag.StringVar(&pathFilter, "path", "", "Restrict search/similar results to images within this directory path")
 	flag.BoolVar(&replace, "replace", false, "Re-process and overwrite descriptions for images already in the database")
+	flag.BoolVar(&refresh, "refresh", false, "Re-process only images whose description came from a different vision model or an older prompt (can be interrupted and resumed)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: lensdb [flags] [image-folder]\n\n")
 
 		fmt.Fprintf(os.Stderr, "Modes (default: process image-folder):\n")
-		for _, name := range []string{"search", "similar", "web", "reindex", "cleanup"} {
+		for _, name := range []string{"search", "similar", "web", "reindex", "index-photos", "cleanup"} {
 			f := flag.Lookup(name)
 			fmt.Fprintf(os.Stderr, "  -%s\t%s\n", f.Name, f.Usage)
 		}
 
 		fmt.Fprintf(os.Stderr, "\nProcess options:\n")
-		for _, name := range []string{"replace"} {
+		for _, name := range []string{"replace", "refresh"} {
 			f := flag.Lookup(name)
 			fmt.Fprintf(os.Stderr, "  -%s\t%s\n", f.Name, f.Usage)
 		}
@@ -214,19 +258,17 @@ func main() {
 		}
 	}
 
-	// Get embedding model from environment if not provided
+	// Get embedding model from environment if not provided; if neither is set,
+	// the model recorded in the database is used (see below).
 	if embeddingModel == "" {
 		embeddingModel = os.Getenv("OLLAMA_EMBEDDING_MODEL")
-		if embeddingModel == "" {
-			embeddingModel = "bge-m3"
-		}
 	}
 
 	// Get vision model from environment if not provided
 	if visionModel == "" {
 		visionModel = os.Getenv("OLLAMA_VISION_MODEL")
 		if visionModel == "" {
-			visionModel = "qwen3-vl:8b"
+			visionModel = defaultVisionModel
 		}
 	}
 
@@ -240,13 +282,28 @@ func main() {
 	}
 	defer db.Close()
 
+	indexedModel, err := getSetting(db, settingEmbeddingModel)
+	if err != nil {
+		log.Fatalf("Failed to read database settings: %v", err)
+	}
+	if embeddingModel == "" {
+		embeddingModel = indexedModel
+		if embeddingModel == "" {
+			embeddingModel = defaultEmbeddingModel
+		}
+	}
+
 	// Handle web mode
 	if webMode {
 		// Verify Ollama API is available before starting web server
-		if err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
+		if _, err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
 			log.Fatalf("Error: Ollama API is not available at %s\n"+
 				"Please ensure Ollama is running and the model '%s' is available.\n"+
 				"Details: %v", ollamaURL, embeddingModel, err)
+		}
+
+		if err := checkEmbeddingModel(db, embeddingModel); err != nil {
+			log.Fatalf("Error: %v", err)
 		}
 
 		fmt.Printf("Starting web server on http://%s\n", net.JoinHostPort(host, strconv.Itoa(port)))
@@ -257,10 +314,14 @@ func main() {
 	// Handle search mode
 	if searchQuery != "" {
 		// Verify Ollama API is available before searching
-		if err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
+		if _, err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
 			log.Fatalf("Error: Ollama API is not available at %s\n"+
 				"Please ensure Ollama is running and the model '%s' is available.\n"+
 				"Details: %v", ollamaURL, embeddingModel, err)
+		}
+
+		if err := checkEmbeddingModel(db, embeddingModel); err != nil {
+			log.Fatalf("Error: %v", err)
 		}
 
 		err = searchImages(db, searchQuery, ollamaURL, embeddingModel, pathFilter)
@@ -281,13 +342,21 @@ func main() {
 
 	// Handle reindex mode
 	if reindex {
-		if err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
+		if _, err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
 			log.Fatalf("Error: Ollama API is not available at %s\n"+
 				"Please ensure Ollama is running and the model '%s' is available.\n"+
 				"Details: %v", ollamaURL, embeddingModel, err)
 		}
-		if err := reindexDatabase(db, ollamaURL, embeddingModel); err != nil {
+		if err := reindexDatabase(db, ollamaURL, embeddingModel, visionModel); err != nil {
 			log.Fatalf("Failed to reindex database: %v", err)
+		}
+		return
+	}
+
+	// Handle photo index mode
+	if indexPhotos {
+		if err := updatePhotoIndex(db, ollamaURL, visionModel); err != nil {
+			log.Fatalf("Failed to index photos: %v", err)
 		}
 		return
 	}
@@ -308,10 +377,15 @@ func main() {
 	folderPath := positional[0]
 
 	// Verify Ollama embedding API is available before processing
-	if err := verifyOllamaAPI(ollamaURL, embeddingModel); err != nil {
+	dimensions, err := verifyOllamaAPI(ollamaURL, embeddingModel)
+	if err != nil {
 		log.Fatalf("Error: Ollama API is not available at %s\n"+
 			"Please ensure Ollama is running and the model '%s' is available.\n"+
 			"Details: %v", ollamaURL, embeddingModel, err)
+	}
+
+	if err := prepareEmbeddingModel(db, embeddingModel, dimensions); err != nil {
+		log.Fatalf("Error: %v", err)
 	}
 
 	if useAnthropic {
@@ -334,7 +408,11 @@ func main() {
 	}
 
 	// Process images in folder
-	err = processFolder(folderPath, db, apiKey, ollamaURL, embeddingModel, visionModel, useAnthropic, replace)
+	err = processFolder(folderPath, db, apiKey, ollamaURL, embeddingModel, visionModel, useAnthropic, replace, refresh)
+	if photoErr := updatePhotoIndex(db, ollamaURL, visionModel); photoErr != nil {
+		log.Printf("Warning: photos were not added to the photo index, so they are only found by description: %v\n"+
+			"Make sure '%s' is installed (needs Ollama 0.40.4 or later), then run 'lensdb -index-photos'.", photoErr, photoModel)
+	}
 	if err != nil {
 		log.Fatalf("Failed to process folder: %v", err)
 	}
@@ -370,7 +448,12 @@ func initDatabase(dbPath string) (*sql.DB, error) {
 		description TEXT NOT NULL,
 		embedding BLOB,
 		thumbnail BLOB,
+		described_by TEXT,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
 	);
 	`
 
@@ -382,26 +465,16 @@ func initDatabase(dbPath string) (*sql.DB, error) {
 	// Migrate existing databases: add thumbnail column if missing
 	_, _ = db.Exec(`ALTER TABLE image_descriptions ADD COLUMN thumbnail BLOB`)
 
-	// Migrate vec_descriptions if it was created with a different embedding dimension.
-	// Drop and recreate (data will be rebuilt by -reindex).
-	var vecSchema string
-	db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_descriptions'").Scan(&vecSchema)
-	expectedDim := fmt.Sprintf("float[%d]", embeddingDimensions)
-	if vecSchema != "" && !strings.Contains(vecSchema, expectedDim) {
-		if _, err = db.Exec("DROP TABLE vec_descriptions"); err != nil {
-			return nil, fmt.Errorf("failed to drop outdated vec_descriptions: %w", err)
-		}
-		log.Printf("vec_descriptions dimension changed to %d — run -reindex to rebuild the vector index.", embeddingDimensions)
+	// Migrate existing databases: record which model wrote each description
+	_, _ = db.Exec(`ALTER TABLE image_descriptions ADD COLUMN described_by TEXT`)
+
+	if err := initVecTable(db); err != nil {
+		return nil, err
 	}
 
-	// Create virtual table for vector search if not exists
-	createVecTableSQL := fmt.Sprintf(`
-	CREATE VIRTUAL TABLE IF NOT EXISTS vec_descriptions USING vec0(
-		embedding float[%d]
-	);
-	`, embeddingDimensions)
-
-	_, err = db.Exec(createVecTableSQL)
+	// Create virtual table for photo embeddings if not exists
+	_, err = db.Exec(fmt.Sprintf(
+		"CREATE VIRTUAL TABLE IF NOT EXISTS vec_photos USING vec0(embedding float[%d] distance_metric=cosine)", photoDimensions))
 	if err != nil {
 		return nil, err
 	}
@@ -429,9 +502,124 @@ func initDatabase(dbPath string) (*sql.DB, error) {
 	} else if n, _ := res.RowsAffected(); n > 0 {
 		log.Printf("Removed %d orphaned vector entries.", n)
 	}
+	_, _ = db.Exec(`DELETE FROM vec_photos WHERE rowid NOT IN (SELECT id FROM image_descriptions)`)
 	_, _ = db.Exec(`DELETE FROM fts_descriptions WHERE rowid NOT IN (SELECT id FROM image_descriptions)`)
 
 	return db, nil
+}
+
+// vecDimensions matches the vector size in the vec_descriptions schema.
+var vecDimensions = regexp.MustCompile(`float\[(\d+)\]`)
+
+// initVecTable creates the vector index if it is missing. Indexes from earlier
+// versions ranked by Euclidean distance over vectors of varying length, which
+// skewed the order; they are rebuilt from the stored embeddings to use cosine.
+func initVecTable(db *sql.DB) error {
+	var schema string
+	err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_descriptions'").Scan(&schema)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	dimensions := embeddingDimensions
+	if m := vecDimensions.FindStringSubmatch(schema); m != nil {
+		dimensions, _ = strconv.Atoi(m[1])
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if !strings.Contains(schema, "distance_metric=cosine") {
+		if err := rebuildVecTable(tx, dimensions); err != nil {
+			return err
+		}
+	}
+
+	// Databases from before the model was recorded: infer it from the vector
+	// size, which is all earlier versions could tell apart.
+	legacyModel := map[int]string{1024: "bge-m3", 768: "nomic-embed-text"}[dimensions]
+	if legacyModel != "" {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO settings (key, value)
+			SELECT ?, ? WHERE EXISTS (SELECT 1 FROM image_descriptions)`, settingEmbeddingModel, legacyModel); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// rebuildVecTable recreates the vector index from the embeddings stored in
+// image_descriptions, skipping any of a different size.
+func rebuildVecTable(tx *sql.Tx, dimensions int) error {
+	if _, err := tx.Exec("DROP TABLE IF EXISTS vec_descriptions"); err != nil {
+		return fmt.Errorf("failed to drop vector index: %w", err)
+	}
+	if _, err := tx.Exec(fmt.Sprintf(
+		"CREATE VIRTUAL TABLE vec_descriptions USING vec0(embedding float[%d] distance_metric=cosine)", dimensions)); err != nil {
+		return fmt.Errorf("failed to create vector index: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO vec_descriptions (rowid, embedding)
+		SELECT id, embedding FROM image_descriptions WHERE length(embedding) = ?`, dimensions*4); err != nil {
+		return fmt.Errorf("failed to fill vector index: %w", err)
+	}
+	return nil
+}
+
+const settingEmbeddingModel = "embedding_model"
+
+// getSetting returns the stored value, or "" if it isn't set.
+func getSetting(db *sql.DB, key string) (string, error) {
+	var value string
+	err := db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return value, err
+}
+
+func setSetting(tx *sql.Tx, key, value string) error {
+	_, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+// checkEmbeddingModel reports an error if the stored vectors came from another
+// model. Vectors of different models can't be compared, even at the same size.
+func checkEmbeddingModel(db *sql.DB, model string) error {
+	indexed, err := getSetting(db, settingEmbeddingModel)
+	if err != nil {
+		return err
+	}
+	if indexed == "" || strings.TrimSuffix(indexed, ":latest") == strings.TrimSuffix(model, ":latest") {
+		return nil
+	}
+	return fmt.Errorf("the database was indexed with embedding model '%s', not '%s'.\n"+
+		"Run 'lensdb -reindex -embedding-model %s' to switch, or use '%s'", indexed, model, model, indexed)
+}
+
+// prepareEmbeddingModel sets up an empty database for the given model, or checks
+// that a database with images in it uses the same one.
+func prepareEmbeddingModel(db *sql.DB, model string, dimensions int) error {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM image_descriptions").Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return checkEmbeddingModel(db, model)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := rebuildVecTable(tx, dimensions); err != nil {
+		return err
+	}
+	if err := setSetting(tx, settingEmbeddingModel, model); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // imageExistsInDB checks if an image path already has an entry in the database
@@ -451,95 +639,109 @@ func imageExistsInDB(db *sql.DB, imagePath string) (bool, error) {
 	return count > 0, nil
 }
 
-// generateEmbedding calls Ollama API to generate an embedding for the given text
-func generateEmbedding(text, ollamaURL, model string) ([]float32, error) {
-	reqBody := OllamaEmbeddingRequest{
-		Model:  model,
-		Prompt: text,
-	}
+// embeddingPrompts holds the prefixes that models expect on search queries and
+// stored texts. Models that aren't listed get the plain text.
+var embeddingPrompts = map[string]struct{ query, document string }{
+	"qwen3-embedding":  {query: "Instruct: Given a search query, retrieve photo descriptions that match the query\nQuery:"},
+	"embeddinggemma":   {query: "task: search result | query: ", document: "title: none | text: "},
+	"nomic-embed-text": {query: "search_query: ", document: "search_document: "},
+}
 
-	jsonData, err := json.Marshal(reqBody)
+// cpuOnly keeps the embedding model out of VRAM. On small GPUs it would evict the
+// vision model and force a slow reload for every image, while embedding a single
+// text on the CPU takes well under a second.
+var cpuOnly = map[string]any{"num_gpu": 0}
+
+// embedQuery generates the embedding for a search query.
+func embedQuery(query, ollamaURL, model string) ([]float32, error) {
+	name, _, _ := strings.Cut(model, ":")
+	embeddings, err := requestEmbeddings([]any{embeddingPrompts[name].query + query}, ollamaURL, model, cpuOnly)
 	if err != nil {
 		return nil, err
 	}
+	return embeddings[0], nil
+}
 
-	url := ollamaURL + "/api/embeddings"
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+// embedDocuments generates embeddings for image descriptions, in order.
+func embedDocuments(texts []string, ollamaURL, model string, options map[string]any) ([][]float32, error) {
+	name, _, _ := strings.Cut(model, ":")
+	input := make([]any, len(texts))
+	for i, t := range texts {
+		input[i] = embeddingPrompts[name].document + t
+	}
+	return requestEmbeddings(input, ollamaURL, model, options)
+}
+
+// requestEmbeddings calls the Ollama API to embed one or more texts or images
+func requestEmbeddings(input []any, ollamaURL, model string, options map[string]any) ([][]float32, error) {
+	var resp OllamaEmbeddingResponse
+	err := postOllama(ollamaURL+"/api/embed", OllamaEmbeddingRequest{Model: model, Input: input, Options: options}, &resp)
 	if err != nil {
 		return nil, err
 	}
+	if len(resp.Embeddings) != len(input) {
+		return nil, fmt.Errorf("Ollama returned %d embeddings for %d inputs", len(resp.Embeddings), len(input))
+	}
+	for _, e := range resp.Embeddings {
+		if len(e) == 0 {
+			return nil, fmt.Errorf("Ollama returned an empty embedding")
+		}
+	}
+	return resp.Embeddings, nil
+}
 
-	req.Header.Set("Content-Type", "application/json")
+// freeGPU unloads the given models so that bulk embedding gets the GPU. The vision
+// model fills a small GPU by itself, which makes photo embedding fail. And Ollama
+// keeps using a copy loaded with cpuOnly even for requests without that option.
+func freeGPU(ollamaURL string, models ...string) {
+	for _, model := range models {
+		// A request with keep_alive 0 and no prompt unloads without loading first.
+		request := map[string]any{"model": model, "keep_alive": 0}
+		// Errors don't matter: a model that isn't installed isn't loaded either.
+		_ = postOllama(ollamaURL+"/api/generate", request, &struct{}{})
+	}
+}
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+// postOllama sends a JSON request to Ollama and decodes the JSON response
+func postOllama(url string, request, response any) error {
+	jsonData, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to Ollama at %s: %w", url, err)
+		return err
+	}
+	resp, err := ollamaClient.Post(url, "application/json", bytes.NewReader(jsonData))
+	if err != nil {
+		return fmt.Errorf("Ollama request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Ollama API request failed with status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("Ollama API request failed with status %d: %s", resp.StatusCode, string(body))
 	}
-
-	var ollamaResp OllamaEmbeddingResponse
-	err = json.Unmarshal(body, &ollamaResp)
-	if err != nil {
-		return nil, err
+	if err := json.Unmarshal(body, response); err != nil {
+		return fmt.Errorf("failed to parse Ollama response: %w", err)
 	}
-
-	if len(ollamaResp.Embedding) == 0 {
-		return nil, fmt.Errorf("no embedding in Ollama response")
-	}
-
-	return ollamaResp.Embedding, nil
+	return nil
 }
 
-// verifyOllamaAPI checks if the Ollama API is available and the specified model is accessible
-func verifyOllamaAPI(ollamaURL, model string) error {
-	reqBody := OllamaEmbeddingRequest{
-		Model:  model,
-		Prompt: "test",
-	}
-
-	jsonData, err := json.Marshal(reqBody)
+// verifyOllamaAPI checks that Ollama is available with the given embedding model
+// and returns the size of the vectors it produces
+func verifyOllamaAPI(ollamaURL, model string) (int, error) {
+	embedding, err := embedQuery("test", ollamaURL, model)
 	if err != nil {
-		return fmt.Errorf("failed to marshal test request: %w", err)
+		return 0, err
 	}
-
-	url := ollamaURL + "/api/embeddings"
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return fmt.Errorf("failed to create test request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("cannot connect to Ollama server: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("Ollama API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return len(embedding), nil
 }
 
 // verifyAnthropicAPI checks if the Anthropic API is available with the given API key
 func verifyAnthropicAPI(apiKey string) error {
 	// Create a minimal test request
 	reqBody := AnthropicRequest{
-		Model:     "claude-sonnet-4-5-20250929",
+		Model:     anthropicModel,
 		MaxTokens: 1,
 		Messages: []Message{
 			{
@@ -583,7 +785,11 @@ func verifyAnthropicAPI(apiKey string) error {
 	return nil
 }
 
-func processFolder(folderPath string, db *sql.DB, apiKey, ollamaURL, embeddingModel, visionModel string, useAnthropic, replace bool) error {
+// maxConsecutiveFailures stops a run when every image fails, which means the
+// model or the server is the problem rather than a single damaged file.
+const maxConsecutiveFailures = 3
+
+func processFolder(folderPath string, db *sql.DB, apiKey, ollamaURL, embeddingModel, visionModel string, useAnthropic, replace, refresh bool) error {
 	imageExtensions := map[string]bool{
 		".jpg":  true,
 		".jpeg": true,
@@ -592,51 +798,27 @@ func processFolder(folderPath string, db *sql.DB, apiKey, ollamaURL, embeddingMo
 		".webp": true,
 	}
 
-	return filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
+	model := visionModel
+	if useAnthropic {
+		model = anthropicModel
+	}
+	describedBy := model + " prompt-v" + promptVersion
 
-		if info.IsDir() {
-			return nil
-		}
-
-		ext := strings.ToLower(filepath.Ext(path))
-		if !imageExtensions[ext] {
-			return nil
-		}
-
-		// Check if image already exists in database
-		exists, err := imageExistsInDB(db, path)
-		if err != nil {
-			log.Printf("Failed to check if image exists in DB %s: %v", path, err)
-			return nil
-		}
-
-		if exists && !replace {
-			fmt.Printf("⊘ Skipping (already in DB): %s\n", path)
-			return nil
-		}
-
-		fmt.Printf("Processing: %s\n", path)
-
+	processImage := func(path string) error {
 		var description string
+		var err error
 		if useAnthropic {
 			description, err = describeImage(path, apiKey)
-			if err != nil {
-				return fmt.Errorf("failed to describe image %s - Anthropic API error: %w", path, err)
-			}
 		} else {
 			description, err = describeImageWithOllama(path, ollamaURL, visionModel)
-			if err != nil {
-				return fmt.Errorf("failed to describe image %s - Ollama API error: %w", path, err)
-			}
+		}
+		if err != nil {
+			return fmt.Errorf("failed to describe image: %w", err)
 		}
 
-		// Generate embedding from description
-		embedding, err := generateEmbedding(description, ollamaURL, embeddingModel)
+		embeddings, err := embedDocuments([]string{description}, ollamaURL, embeddingModel, cpuOnly)
 		if err != nil {
-			return fmt.Errorf("failed to generate embedding for %s - Ollama API error: %w", path, err)
+			return fmt.Errorf("failed to generate embedding: %w", err)
 		}
 
 		thumbnail, err := generateThumbnail(path)
@@ -644,14 +826,72 @@ func processFolder(folderPath string, db *sql.DB, apiKey, ollamaURL, embeddingMo
 			log.Printf("Warning: failed to generate thumbnail for %s: %v", path, err)
 		}
 
-		err = storeImageDescription(db, path, description, embedding, thumbnail)
+		if err := storeImageDescription(db, path, description, describedBy, embeddings[0], thumbnail); err != nil {
+			return fmt.Errorf("failed to store description: %w", err)
+		}
+		return nil
+	}
+
+	failed, consecutive := 0, 0
+	err := filepath.Walk(folderPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return fmt.Errorf("failed to store description for %s: %w", path, err)
+			if path == folderPath {
+				return err
+			}
+			log.Printf("✗ Cannot read %s: %v", path, err)
+			failed++
+			return nil
 		}
 
+		if info.IsDir() || !imageExtensions[strings.ToLower(filepath.Ext(path))] {
+			return nil
+		}
+
+		exists, current, err := imageStatus(db, path, describedBy)
+		if err != nil {
+			return fmt.Errorf("failed to look up %s: %w", path, err)
+		}
+		if exists && !replace && !(refresh && !current) {
+			fmt.Printf("⊘ Skipping (already in DB): %s\n", path)
+			return nil
+		}
+
+		fmt.Printf("Processing: %s\n", path)
+		if err := processImage(path); err != nil {
+			log.Printf("✗ Skipped %s: %v", path, err)
+			failed++
+			consecutive++
+			if consecutive >= maxConsecutiveFailures {
+				return fmt.Errorf("stopped after %d failures in a row, last: %w", consecutive, err)
+			}
+			return nil
+		}
+		consecutive = 0
 		fmt.Printf("✓ Stored description for: %s\n", path)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d files could not be processed (see above); run the same command again to retry them", failed)
+	}
+	return nil
+}
+
+// imageStatus reports whether an image is in the database and whether its
+// description was made by describedBy (model and prompt version).
+func imageStatus(db *sql.DB, imagePath, describedBy string) (exists, current bool, err error) {
+	absPath, err := filepath.Abs(imagePath)
+	if err != nil {
+		absPath = imagePath
+	}
+	var by sql.NullString
+	err = db.QueryRow("SELECT described_by FROM image_descriptions WHERE path = ?", absPath).Scan(&by)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	return err == nil, by.String == describedBy, err
 }
 
 // resizeImage resizes an image so its longest side is maxSize pixels
@@ -758,7 +998,7 @@ func describeImage(imagePath string, apiKey string) (string, error) {
 
 	// Create API request
 	reqBody := AnthropicRequest{
-		Model:     "claude-sonnet-4-5-20250929",
+		Model:     anthropicModel,
 		MaxTokens: 1024,
 		Messages: []Message{
 			{
@@ -774,7 +1014,7 @@ func describeImage(imagePath string, apiKey string) (string, error) {
 					},
 					{
 						Type: "text",
-						Text: "Please provide a detailed description of this image.",
+						Text: descriptionPrompt,
 					},
 				},
 			},
@@ -860,56 +1100,65 @@ func describeImageWithOllama(imagePath, ollamaURL, visionModel string) (string, 
 	reqBody := OllamaChatRequest{
 		Model:  visionModel,
 		Stream: false,
+		// Thinking multiplies the time per image without better descriptions.
+		Think: false,
+		Options: map[string]any{
+			"temperature": 0.2,
+			"num_ctx":     4096, // enough for one image; larger contexts cost VRAM
+			"num_predict": 2048, // stops models that get stuck repeating themselves
+		},
 		Messages: []OllamaChatMessage{
 			{
 				Role:    "user",
-				Content: "Please provide a detailed description of this image.",
+				Content: descriptionPrompt,
 				Images:  []string{base64Image},
 			},
 		},
 	}
 
-	jsonData, err := json.Marshal(reqBody)
-	if err != nil {
+	var resp OllamaChatResponse
+	if err := postOllama(ollamaURL+"/api/chat", reqBody, &resp); err != nil {
 		return "", err
 	}
-
-	apiURL := ollamaURL + "/api/chat"
-	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return "", err
+	if resp.DoneReason == "length" {
+		return "", fmt.Errorf("model '%s' did not finish its description within the length limit", visionModel)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to connect to Ollama at %s: %w", apiURL, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Ollama API request failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var ollamaResp OllamaChatResponse
-	if err := json.Unmarshal(body, &ollamaResp); err != nil {
-		return "", fmt.Errorf("failed to parse Ollama response: %w", err)
-	}
-
-	if ollamaResp.Message.Content == "" {
+	description := cleanDescription(resp.Message.Content)
+	if description == "" {
 		return "", fmt.Errorf("no content in Ollama response")
 	}
-
-	return ollamaResp.Message.Content, nil
+	return description, nil
 }
 
-func storeImageDescription(db *sql.DB, imagePath string, description string, embedding []float32, thumbnail []byte) error {
+var (
+	sentenceEnd = regexp.MustCompile(`[.!?]["”’)]*\s+`)
+	// absenceSentence matches "No people or text are visible." and the like. The
+	// lowercase letter after "No" keeps sentences about a "No Parking" sign.
+	absenceSentence = regexp.MustCompile(`^(No|There (is|are) no) [a-z].*\b(visible|present|seen|shown|discernible|legible|readable|identifiable)\b`)
+)
+
+// cleanDescription drops sentences that list what is not in the image. Models
+// write them despite the prompt, and they match searches for the absent things.
+func cleanDescription(text string) string {
+	text = strings.TrimSpace(text)
+	var kept strings.Builder
+	for rest := text; rest != ""; {
+		end := len(rest)
+		if loc := sentenceEnd.FindStringIndex(rest); loc != nil {
+			end = loc[1]
+		}
+		if !absenceSentence.MatchString(rest[:end]) {
+			kept.WriteString(rest[:end])
+		}
+		rest = rest[end:]
+	}
+	if cleaned := strings.TrimSpace(kept.String()); cleaned != "" {
+		return cleaned
+	}
+	return text
+}
+
+func storeImageDescription(db *sql.DB, imagePath, description, describedBy string, embedding []float32, thumbnail []byte) error {
 	filename := filepath.Base(imagePath)
 	foldername := filepath.Base(filepath.Dir(imagePath))
 	absPath, err := filepath.Abs(imagePath)
@@ -937,9 +1186,9 @@ func storeImageDescription(db *sql.DB, imagePath string, description string, emb
 	switch {
 	case err == sql.ErrNoRows:
 		result, err := tx.Exec(`
-		INSERT INTO image_descriptions (filename, foldername, path, description, embedding, thumbnail)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-			filename, foldername, absPath, description, embeddingBlob, thumbnail)
+		INSERT INTO image_descriptions (filename, foldername, path, description, described_by, embedding, thumbnail)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			filename, foldername, absPath, description, describedBy, embeddingBlob, thumbnail)
 		if err != nil {
 			return err
 		}
@@ -951,9 +1200,9 @@ func storeImageDescription(db *sql.DB, imagePath string, description string, emb
 	default:
 		_, err = tx.Exec(`
 		UPDATE image_descriptions
-		SET filename = ?, foldername = ?, description = ?, embedding = ?, thumbnail = ?
+		SET filename = ?, foldername = ?, description = ?, described_by = ?, embedding = ?, thumbnail = ?
 		WHERE id = ?`,
-			filename, foldername, description, embeddingBlob, thumbnail, rowID)
+			filename, foldername, description, describedBy, embeddingBlob, thumbnail, rowID)
 		if err != nil {
 			return err
 		}
@@ -966,6 +1215,10 @@ func storeImageDescription(db *sql.DB, imagePath string, description string, emb
 	if _, err = tx.Exec("INSERT INTO vec_descriptions (rowid, embedding) VALUES (?, ?)", rowID, embeddingBlob); err != nil {
 		return err
 	}
+	// The thumbnail may have changed; updatePhotoIndex adds the photo again.
+	if _, err = tx.Exec("DELETE FROM vec_photos WHERE rowid = ?", rowID); err != nil {
+		return err
+	}
 	if _, err = tx.Exec("DELETE FROM fts_descriptions WHERE rowid = ?", rowID); err != nil {
 		return err
 	}
@@ -976,9 +1229,6 @@ func storeImageDescription(db *sql.DB, imagePath string, description string, emb
 	return tx.Commit()
 }
 
-// hybridSearch runs vector search and FTS, merges results with Reciprocal Rank
-// Fusion (k=60), giving FTS matches ftsWeight× the vector weight so that exact
-// word matches surface above purely contextual ones.
 // likePrefix returns a LIKE pattern (used with ESCAPE '!') matching strings
 // that start with prefix, so "_" and "%" in paths are matched literally.
 func likePrefix(prefix string) string {
@@ -995,32 +1245,98 @@ func deserializeFloat32(data []byte) []float32 {
 	return out
 }
 
-func dotProduct(a, b []float32) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
+// cosineSimilarity ignores vector length, matching the metric of the vec table.
+func cosineSimilarity(a, b []float32) float64 {
+	if len(a) != len(b) {
+		return 0
 	}
-	var sum float64
-	for i := 0; i < n; i++ {
-		sum += float64(a[i]) * float64(b[i])
+	var dot, normA, normB float64
+	for i := range a {
+		x, y := float64(a[i]), float64(b[i])
+		dot += x * y
+		normA += x * x
+		normB += y * y
 	}
-	return sum
+	if normA == 0 || normB == 0 {
+		return 0
+	}
+	return dot / math.Sqrt(normA*normB)
 }
 
-func hybridSearch(db *sql.DB, queryBlob []byte, ftsQuery string, limit int, pathFilter string) ([]SearchResult, error) {
+// ftsSearch returns the ids of descriptions matching the query, best first, and
+// whether they match all of it. The query is first used as written, so FTS5
+// syntax like "exact phrase" or OR works. Ordinary text often isn't valid FTS5
+// (black-and-white, what's, U5,), so it is retried with each word quoted, and
+// finally with any of the words.
+func ftsSearch(db *sql.DB, query string, limit int, pathFilter string) (ids []int64, full bool) {
+	var words []string
+	for _, w := range strings.Fields(query) {
+		if strings.ContainsFunc(w, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+			words = append(words, `"`+strings.ReplaceAll(w, `"`, "")+`"`)
+		}
+	}
+
+	run := func(match string) []int64 {
+		stmt := `SELECT img.id FROM fts_descriptions fts
+			JOIN image_descriptions img ON fts.rowid = img.id
+			WHERE fts.description MATCH ?`
+		args := []any{match}
+		if pathFilter != "" {
+			stmt += ` AND img.path LIKE ? ESCAPE '!'`
+			args = append(args, likePrefix(pathFilter))
+		}
+		rows, err := db.Query(stmt+` ORDER BY rank LIMIT ?`, append(args, limit)...)
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil
+			}
+			ids = append(ids, id)
+		}
+		// Syntax errors can also surface here; no ids means try the next form.
+		if rows.Err() != nil {
+			return nil
+		}
+		return ids
+	}
+
+	if ids := run(query); len(ids) > 0 {
+		return ids, true
+	}
+	if len(words) == 0 {
+		return nil, false
+	}
+	if ids := run(strings.Join(words, " ")); len(ids) > 0 {
+		return ids, true
+	}
+	return run(strings.Join(words, " OR ")), false
+}
+
+// hybridSearch runs vector search and FTS, merges results with Reciprocal Rank
+// Fusion (k=60), giving FTS matches ftsWeight× the vector weight so that exact
+// word matches surface above purely contextual ones.
+// Matches on only some of the words weigh the same as vector matches. Matches on
+// the photo itself weigh most: they found the right photo far more often than
+// descriptions did. photoBlob is nil when there is no photo index.
+func hybridSearch(db *sql.DB, queryBlob, photoBlob []byte, ftsQuery string, limit int, pathFilter string) ([]SearchResult, error) {
 	type entry struct {
 		SearchResult
 		id int64
 	}
 
 	const rrfK = 60.0
-	const ftsWeight = 2.0
+	const photoWeight = 3.0
 
 	var vecEntries []entry
 
 	if pathFilter != "" {
 		// In-memory vector search scoped to the path: no k cap applies.
-		// Fetch all images matching the path, rank by dot-product similarity.
+		// Fetch all images matching the path, rank by cosine similarity.
 		queryEmbedding := deserializeFloat32(queryBlob)
 		rows, err := db.Query(`
 			SELECT id, filename, foldername, path, description, embedding, thumbnail
@@ -1044,7 +1360,7 @@ func hybridSearch(db *sql.DB, queryBlob []byte, ftsQuery string, limit int, path
 			if len(thumbnailBlob) > 0 {
 				e.Thumbnail = base64.StdEncoding.EncodeToString(thumbnailBlob)
 			}
-			candidates = append(candidates, candidate{entry: e, score: dotProduct(queryEmbedding, deserializeFloat32(embeddingBlob))})
+			candidates = append(candidates, candidate{entry: e, score: cosineSimilarity(queryEmbedding, deserializeFloat32(embeddingBlob))})
 		}
 		if err := rows.Err(); err != nil {
 			return nil, err
@@ -1082,39 +1398,12 @@ func hybridSearch(db *sql.DB, queryBlob []byte, ftsQuery string, limit int, path
 		}
 	}
 
-	// --- FTS search (best-effort; fall back to vector-only on error) ---
-	type ftsEntry struct {
-		id int64
+	// --- FTS search (best-effort; without matches the vector results stand alone) ---
+	ftsIDs, full := ftsSearch(db, ftsQuery, limit*5, pathFilter)
+	ftsWeight := 1.0
+	if full {
+		ftsWeight = 2.0
 	}
-	var ftsEntries []ftsEntry
-
-	var ftsRows *sql.Rows
-	var ftsErr error
-	if pathFilter != "" {
-		ftsRows, ftsErr = db.Query(`
-			SELECT img.id FROM fts_descriptions fts
-			JOIN image_descriptions img ON fts.rowid = img.id
-			WHERE fts.description MATCH ? AND img.path LIKE ? ESCAPE '!'
-			ORDER BY rank`,
-			ftsQuery, likePrefix(pathFilter))
-	} else {
-		ftsRows, ftsErr = db.Query(`
-			SELECT img.id FROM fts_descriptions fts
-			JOIN image_descriptions img ON fts.rowid = img.id
-			WHERE fts.description MATCH ?
-			ORDER BY rank LIMIT ?`,
-			ftsQuery, limit*5)
-	}
-	if ftsErr == nil {
-		defer ftsRows.Close()
-		for ftsRows.Next() {
-			var fe ftsEntry
-			if err := ftsRows.Scan(&fe.id); err == nil {
-				ftsEntries = append(ftsEntries, fe)
-			}
-		}
-	}
-	// ftsErr != nil just means we skip FTS contribution (vector search still runs)
 
 	// --- Reciprocal Rank Fusion ---
 	type scored struct {
@@ -1130,21 +1419,32 @@ func hybridSearch(db *sql.DB, queryBlob []byte, ftsQuery string, limit int, path
 		scoreMap[e.id] = &scored{entry: cp, score: s}
 	}
 
-	for rank, fe := range ftsEntries {
-		s := ftsWeight / (rrfK + float64(rank))
-		if existing, ok := scoreMap[fe.id]; ok {
+	add := func(id int64, s float64) {
+		if existing, ok := scoreMap[id]; ok {
 			existing.score += s
 		} else {
-			// FTS-only hit: we need the full row data
+			// Not among the description matches: we need the full row data
 			var e entry
 			var thumbnailBlob []byte
-			row := db.QueryRow(`SELECT id, filename, foldername, path, description, 0.0, thumbnail FROM image_descriptions WHERE id = ?`, fe.id)
+			row := db.QueryRow(`SELECT id, filename, foldername, path, description, 0.0, thumbnail FROM image_descriptions WHERE id = ?`, id)
 			if err := row.Scan(&e.id, &e.Filename, &e.Foldername, &e.Path, &e.Description, &e.Distance, &thumbnailBlob); err == nil {
 				if len(thumbnailBlob) > 0 {
 					e.Thumbnail = base64.StdEncoding.EncodeToString(thumbnailBlob)
 				}
-				scoreMap[fe.id] = &scored{entry: e, score: s}
+				scoreMap[id] = &scored{entry: e, score: s}
 			}
+		}
+	}
+	for rank, id := range ftsIDs {
+		add(id, ftsWeight/(rrfK+float64(rank)))
+	}
+	if photoBlob != nil {
+		photoIDs, err := nearestPhotos(db, photoBlob, limit*5, pathFilter)
+		if err != nil {
+			return nil, err
+		}
+		for rank, id := range photoIDs {
+			add(id, photoWeight/(rrfK+float64(rank)))
 		}
 	}
 
@@ -1171,7 +1471,7 @@ func searchImages(db *sql.DB, query, ollamaURL, embeddingModel, pathFilter strin
 	fmt.Printf("Searching for: %s\n\n", query)
 
 	// Generate embedding for the query
-	queryEmbedding, err := generateEmbedding(query, ollamaURL, embeddingModel)
+	queryEmbedding, err := embedQuery(query, ollamaURL, embeddingModel)
 	if err != nil {
 		return fmt.Errorf("failed to generate query embedding: %w", err)
 	}
@@ -1181,7 +1481,7 @@ func searchImages(db *sql.DB, query, ollamaURL, embeddingModel, pathFilter strin
 		return fmt.Errorf("failed to serialize query embedding: %w", err)
 	}
 
-	results, err := hybridSearch(db, queryBlob, query, 10, pathFilter)
+	results, err := hybridSearch(db, queryBlob, embedPhotoQuery(db, query, ollamaURL), query, 10, pathFilter)
 	if err != nil {
 		return err
 	}
@@ -1247,7 +1547,7 @@ func findSimilarImages(db *sql.DB, imagePath, pathFilter string) error {
 				log.Printf("Error scanning result: %v", err)
 				continue
 			}
-			r.score = dotProduct(sourceEmbedding, deserializeFloat32(emb))
+			r.score = cosineSimilarity(sourceEmbedding, deserializeFloat32(emb))
 			simResults = append(simResults, r)
 		}
 		sort.Slice(simResults, func(i, j int) bool { return simResults[i].score > simResults[j].score })
@@ -1270,6 +1570,15 @@ func findSimilarImages(db *sql.DB, imagePath, pathFilter string) error {
 				continue
 			}
 			simResults = append(simResults, r)
+		}
+	}
+
+	if photoResults, err := similarPhotos(db, absPath, 10, pathFilter); err != nil {
+		return err
+	} else if photoResults != nil {
+		simResults = simResults[:0]
+		for _, r := range photoResults {
+			simResults = append(simResults, simResult{SearchResult: r})
 		}
 	}
 
@@ -1298,7 +1607,7 @@ func findSimilarImages(db *sql.DB, imagePath, pathFilter string) error {
 
 // searchImagesForWeb performs hybrid (vector + full-text) search and returns results
 func searchImagesForWeb(db *sql.DB, query, ollamaURL, embeddingModel, pathFilter string) ([]SearchResult, error) {
-	queryEmbedding, err := generateEmbedding(query, ollamaURL, embeddingModel)
+	queryEmbedding, err := embedQuery(query, ollamaURL, embeddingModel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate query embedding: %w", err)
 	}
@@ -1308,7 +1617,7 @@ func searchImagesForWeb(db *sql.DB, query, ollamaURL, embeddingModel, pathFilter
 		return nil, fmt.Errorf("failed to serialize query embedding: %w", err)
 	}
 
-	return hybridSearch(db, queryBlob, query, 25, pathFilter)
+	return hybridSearch(db, queryBlob, embedPhotoQuery(db, query, ollamaURL), query, 25, pathFilter)
 }
 
 // findSimilarImagesForWeb performs similarity search for web interface and returns results
@@ -1327,6 +1636,10 @@ func findSimilarImagesForWeb(db *sql.DB, imagePath, pathFilter string) ([]Search
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve embedding: %w", err)
+	}
+
+	if results, err := similarPhotos(db, absPath, 25, pathFilter); err != nil || results != nil {
+		return results, err
 	}
 
 	type webSimResult struct {
@@ -1354,7 +1667,7 @@ func findSimilarImagesForWeb(db *sql.DB, imagePath, pathFilter string) ([]Search
 				log.Printf("Error scanning result: %v", err)
 				continue
 			}
-			r.score = dotProduct(sourceEmbedding, deserializeFloat32(emb))
+			r.score = cosineSimilarity(sourceEmbedding, deserializeFloat32(emb))
 			if len(thumbnailBlob) > 0 {
 				r.Thumbnail = base64.StdEncoding.EncodeToString(thumbnailBlob)
 			}
@@ -1392,6 +1705,167 @@ func findSimilarImagesForWeb(db *sql.DB, imagePath, pathFilter string) ([]Search
 		results = append(results, r.SearchResult)
 	}
 	return results, nil
+}
+
+// nearestPhotos returns the ids of the photos closest to a photoModel embedding.
+func nearestPhotos(db *sql.DB, blob []byte, limit int, pathFilter string) ([]int64, error) {
+	query, args := `SELECT rowid FROM vec_photos WHERE embedding MATCH ? AND k = ? ORDER BY distance`, []any{blob, limit}
+	if pathFilter != "" {
+		// Scan the folder; filtering the k nearest could leave too few results.
+		query = `SELECT v.rowid FROM vec_photos v JOIN image_descriptions img ON img.id = v.rowid
+			WHERE img.path LIKE ? ESCAPE '!' ORDER BY vec_distance_cosine(v.embedding, ?) LIMIT ?`
+		args = []any{likePrefix(pathFilter), blob, limit}
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("photo search failed: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// similarPhotos finds photos that look like an indexed one. It returns nil if
+// that photo isn't in the photo index, so callers can compare descriptions.
+func similarPhotos(db *sql.DB, absPath string, limit int, pathFilter string) ([]SearchResult, error) {
+	var sourceID int64
+	var blob []byte
+	err := db.QueryRow(`SELECT v.rowid, v.embedding FROM vec_photos v
+		WHERE v.rowid = (SELECT id FROM image_descriptions WHERE path = ?)`, absPath).Scan(&sourceID, &blob)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read photo index: %w", err)
+	}
+	ids, err := nearestPhotos(db, blob, limit+1, pathFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	results := []SearchResult{}
+	for _, id := range ids {
+		if id == sourceID || len(results) == limit {
+			continue
+		}
+		var r SearchResult
+		var thumbnail []byte
+		err := db.QueryRow(`SELECT img.filename, img.foldername, img.path, img.description, img.thumbnail,
+			vec_distance_cosine(v.embedding, ?)
+			FROM image_descriptions img JOIN vec_photos v ON v.rowid = img.id WHERE img.id = ?`, blob, id).
+			Scan(&r.Filename, &r.Foldername, &r.Path, &r.Description, &thumbnail, &r.Distance)
+		if err != nil {
+			return nil, err
+		}
+		r.Thumbnail = base64.StdEncoding.EncodeToString(thumbnail)
+		results = append(results, r)
+	}
+	return results, nil
+}
+
+// embedPhotoQuery embeds a search query for the photo index. It returns nil if
+// the index is empty or the model is unavailable; search then uses descriptions.
+func embedPhotoQuery(db *sql.DB, query, ollamaURL string) []byte {
+	var indexed bool
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM vec_photos)").Scan(&indexed); err != nil || !indexed {
+		return nil
+	}
+	embedding, err := embedQuery(query, ollamaURL, photoModel)
+	if err == nil && len(embedding) != photoDimensions {
+		err = fmt.Errorf("got %d dimensions, want %d", len(embedding), photoDimensions)
+	}
+	if err != nil {
+		log.Printf("Warning: searching descriptions only, '%s' failed: %v", photoModel, err)
+		return nil
+	}
+	blob, err := sqlite_vec.SerializeFloat32(embedding)
+	if err != nil {
+		return nil
+	}
+	return blob
+}
+
+// updatePhotoIndex embeds every photo that isn't in the photo index yet. It uses
+// the stored thumbnails, so the original files are not read. Each batch is saved,
+// so an interrupted run continues where it stopped.
+func updatePhotoIndex(db *sql.DB, ollamaURL, visionModel string) error {
+	rows, err := db.Query(`SELECT id FROM image_descriptions
+		WHERE length(thumbnail) > 0 AND id NOT IN (SELECT rowid FROM vec_photos) ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		fmt.Println("Photo index is up to date.")
+		return nil
+	}
+
+	freeGPU(ollamaURL, visionModel, photoModel)
+	fmt.Printf("Adding %d photos to the photo index...\n", len(ids))
+	for start := 0; start < len(ids); start += reindexBatchSize {
+		batch := ids[start:min(start+reindexBatchSize, len(ids))]
+		if err := indexPhotoBatch(db, ollamaURL, batch); err != nil {
+			fmt.Println()
+			return err
+		}
+		fmt.Printf("\r[%d/%d] photos", start+len(batch), len(ids))
+	}
+	fmt.Println()
+	return nil
+}
+
+func indexPhotoBatch(db *sql.DB, ollamaURL string, ids []int64) error {
+	input := make([]any, len(ids))
+	thumbnails := make([][]byte, len(ids))
+	for i, id := range ids {
+		if err := db.QueryRow("SELECT thumbnail FROM image_descriptions WHERE id = ?", id).Scan(&thumbnails[i]); err != nil {
+			return err
+		}
+		input[i] = imageInput{Image: base64.StdEncoding.EncodeToString(thumbnails[i])}
+	}
+	embeddings, err := requestEmbeddings(input, ollamaURL, photoModel, nil)
+	if err != nil {
+		return err
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, id := range ids {
+		blob, err := sqlite_vec.SerializeFloat32(embeddings[i])
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM vec_photos WHERE rowid = ?", id); err != nil {
+			return err
+		}
+		// Leaves out photos that were removed or replaced in the meantime.
+		if _, err := tx.Exec(`INSERT INTO vec_photos (rowid, embedding)
+			SELECT id, ? FROM image_descriptions WHERE id = ? AND thumbnail = ?`, blob, id, thumbnails[i]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // cleanupDatabase removes rows from image_descriptions (and the associated vec/fts rows)
@@ -1515,6 +1989,7 @@ func deleteEntry(db *sql.DB, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM image_descriptions WHERE id = ?`,
 		`DELETE FROM vec_descriptions WHERE rowid = ?`,
+		`DELETE FROM vec_photos WHERE rowid = ?`,
 		`DELETE FROM fts_descriptions WHERE rowid = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
@@ -1524,35 +1999,13 @@ func deleteEntry(db *sql.DB, id int64) error {
 	return tx.Commit()
 }
 
-// reindexDatabase regenerates embeddings for every row and rebuilds vec_descriptions
-// and fts_descriptions from scratch. Each row is committed individually so a partial
-// run still leaves the database in a consistent state.
-func reindexDatabase(db *sql.DB, ollamaURL, embeddingModel string) error {
-	// Count rows for progress reporting.
-	var total int
-	if err := db.QueryRow("SELECT COUNT(*) FROM image_descriptions").Scan(&total); err != nil {
-		return fmt.Errorf("failed to count rows: %w", err)
-	}
-	if total == 0 {
-		fmt.Println("Database is empty – nothing to reindex.")
-		return nil
-	}
-	fmt.Printf("Reindexing %d entries...\n", total)
+// reindexBatchSize is the number of descriptions embedded per request.
+const reindexBatchSize = 16
 
-	// Wipe the derived indexes; we rebuild them row by row below.
-	if _, err := db.Exec("DELETE FROM vec_descriptions"); err != nil {
-		return fmt.Errorf("failed to clear vec_descriptions: %w", err)
-	}
-
-	// fts5 may not be compiled into the current binary; treat it as best-effort.
-	ftsAvailable := true
-	if _, err := db.Exec("DELETE FROM fts_descriptions"); err != nil {
-		log.Printf("Warning: could not clear fts_descriptions (%v); full-text search index will not be rebuilt.", err)
-		ftsAvailable = false
-	}
-
-	// Load all rows into memory before writing so the read cursor doesn't
-	// block the write transactions (SQLite only allows one writer at a time).
+// reindexDatabase regenerates the embeddings of all descriptions and rebuilds the
+// vector and full-text indexes. Nothing is written until every embedding is
+// ready, so a failed or interrupted run leaves the existing indexes usable.
+func reindexDatabase(db *sql.DB, ollamaURL, embeddingModel, visionModel string) error {
 	type entry struct {
 		id          int64
 		description string
@@ -1561,78 +2014,92 @@ func reindexDatabase(db *sql.DB, ollamaURL, embeddingModel string) error {
 	if err != nil {
 		return fmt.Errorf("failed to query descriptions: %w", err)
 	}
+	defer rows.Close()
 	var entries []entry
 	for rows.Next() {
 		var e entry
 		if err := rows.Scan(&e.id, &e.description); err != nil {
-			rows.Close()
 			return fmt.Errorf("failed to scan row: %w", err)
 		}
 		entries = append(entries, e)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("row iteration error: %w", err)
 	}
 
-	done := 0
-	errors := 0
-	for _, e := range entries {
-		embedding, err := generateEmbedding(e.description, ollamaURL, embeddingModel)
+	total := len(entries)
+	if total == 0 {
+		fmt.Println("Database is empty – nothing to reindex.")
+		return nil
+	}
+	fmt.Printf("Reindexing %d entries with '%s'...\n", total, embeddingModel)
+
+	freeGPU(ollamaURL, visionModel, embeddingModel)
+	embeddings := make([][]float32, 0, total)
+	for start := 0; start < total; start += reindexBatchSize {
+		batch := entries[start:min(start+reindexBatchSize, total)]
+		texts := make([]string, len(batch))
+		for i, e := range batch {
+			texts[i] = e.description
+		}
+		result, err := embedDocuments(texts, ollamaURL, embeddingModel, nil)
 		if err != nil {
-			log.Printf("Error generating embedding for id %d: %v", e.id, err)
-			errors++
-			continue
+			fmt.Println()
+			return fmt.Errorf("failed to generate embeddings, existing indexes were kept: %w", err)
 		}
+		embeddings = append(embeddings, result...)
+		fmt.Printf("\r[%d/%d] embedded", len(embeddings), total)
+	}
+	fmt.Println()
 
-		embeddingBlob, err := sqlite_vec.SerializeFloat32(embedding)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var updated int64
+	for i, e := range entries {
+		blob, err := sqlite_vec.SerializeFloat32(embeddings[i])
 		if err != nil {
-			log.Printf("Error serializing embedding for id %d: %v", e.id, err)
-			errors++
-			continue
+			return fmt.Errorf("failed to serialize embedding: %w", err)
 		}
-
-		tx, err := db.Begin()
+		result, err := tx.Exec("UPDATE image_descriptions SET embedding = ? WHERE id = ? AND description = ?", blob, e.id, e.description)
 		if err != nil {
-			log.Printf("Error starting transaction for id %d: %v", e.id, err)
-			errors++
-			continue
+			return fmt.Errorf("failed to update embedding: %w", err)
 		}
-
-		// Update stored embedding in the main table.
-		if _, err := tx.Exec("UPDATE image_descriptions SET embedding = ? WHERE id = ?", embeddingBlob, e.id); err != nil {
-			tx.Rollback()
-			log.Printf("Error updating embedding for id %d: %v", e.id, err)
-			errors++
-			continue
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
 		}
-
-		// Rebuild vec entry.
-		if _, err := tx.Exec("INSERT OR REPLACE INTO vec_descriptions (rowid, embedding) VALUES (?, ?)", e.id, embeddingBlob); err != nil {
-			tx.Rollback()
-			log.Printf("Error updating vec_descriptions for id %d: %v", e.id, err)
-			errors++
-			continue
-		}
-
-		// Rebuild FTS entry (best-effort).
-		if ftsAvailable {
-			if _, err := tx.Exec("INSERT INTO fts_descriptions (rowid, description) VALUES (?, ?)", e.id, e.description); err != nil {
-				log.Printf("Warning: failed to update fts_descriptions for id %d: %v", e.id, err)
-			}
-		}
-
-		if err := tx.Commit(); err != nil {
-			log.Printf("Error committing transaction for id %d: %v", e.id, err)
-			errors++
-			continue
-		}
-
-		done++
-		fmt.Printf("✓ [%d/%d] id=%d\n", done, total, e.id)
+		updated += n
+	}
+	// Images added or described anew in the meantime still have a vector from the
+	// previous model, which must not end up in the same index.
+	var count int64
+	if err := tx.QueryRow("SELECT COUNT(*) FROM image_descriptions").Scan(&count); err != nil {
+		return err
+	}
+	if count != updated {
+		return fmt.Errorf("images were added or changed while reindexing, existing indexes were kept; run -reindex again")
+	}
+	if err := rebuildVecTable(tx, len(embeddings[0])); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM fts_descriptions"); err != nil {
+		return fmt.Errorf("failed to clear full-text index: %w", err)
+	}
+	if _, err := tx.Exec("INSERT INTO fts_descriptions (rowid, description) SELECT id, description FROM image_descriptions"); err != nil {
+		return fmt.Errorf("failed to rebuild full-text index: %w", err)
+	}
+	if err := setSetting(tx, settingEmbeddingModel, embeddingModel); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 
-	fmt.Printf("\nReindex complete: %d succeeded, %d failed.\n", done, errors)
+	fmt.Printf("Reindex complete: %d entries.\n", total)
 	return nil
 }
 
