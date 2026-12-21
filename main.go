@@ -85,6 +85,7 @@ type SearchResult struct {
 	Description string
 	Distance    float64
 	Thumbnail   string // base64-encoded JPEG for data URL
+	Selected    bool   // the image a similarity search started from
 }
 
 type AnthropicRequest struct {
@@ -1720,6 +1721,22 @@ func findSimilarImagesForWeb(db *sql.DB, imagePath, pathFilter string) ([]Search
 	return results, nil
 }
 
+// loadSearchResult returns the indexed image at absPath as a search result.
+func loadSearchResult(db *sql.DB, absPath string) (SearchResult, error) {
+	var r SearchResult
+	var thumbnail []byte
+	err := db.QueryRow(`SELECT filename, foldername, path, description, thumbnail
+		FROM image_descriptions WHERE path = ?`, absPath).
+		Scan(&r.Filename, &r.Foldername, &r.Path, &r.Description, &thumbnail)
+	if err != nil {
+		return r, err
+	}
+	if len(thumbnail) > 0 {
+		r.Thumbnail = base64.StdEncoding.EncodeToString(thumbnail)
+	}
+	return r, nil
+}
+
 // nearestPhotos returns the ids of the photos closest to a photoModel embedding.
 func nearestPhotos(db *sql.DB, blob []byte, limit int, pathFilter string) ([]int64, error) {
 	query, args := `SELECT rowid FROM vec_photos WHERE embedding MATCH ? AND k = ? ORDER BY distance`, []any{blob, limit}
@@ -2228,6 +2245,9 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
             flex-direction: row;
             align-items: flex-start;
         }
+        .result-card.selected {
+            border: 4px solid #ffb703;
+        }
         .result-image {
             display: block;
             flex-shrink: 0;
@@ -2403,6 +2423,14 @@ func makeSimilarHandler(db *sql.DB, ollamaURL, embeddingModel, pathFilter string
 			return
 		}
 
+		// Show the selected image first, so the matches have a reference.
+		if absPath, err := filepath.Abs(imagePath); err == nil {
+			if selected, err := loadSearchResult(db, absPath); err == nil {
+				selected.Selected = true
+				results = append([]SearchResult{selected}, results...)
+			}
+		}
+
 		renderResults(w, results)
 	}
 }
@@ -2411,7 +2439,7 @@ func makeSimilarHandler(db *sql.DB, ollamaURL, embeddingModel, pathFilter string
 // value for its context, so filenames containing quotes can't break the markup.
 var resultsTemplate = template.Must(template.New("results").Parse(`<div class="results">
 {{- range .}}
-	<div class="result-card">
+	<div class="result-card{{if .Selected}} selected{{end}}">
 		<img src="{{.ImgSrc}}" alt="{{.Filename}}" class="result-image" loading="lazy">
 		<div class="result-content">
 			<div class="result-filename">{{.Filename}}</div>

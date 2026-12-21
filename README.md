@@ -94,7 +94,7 @@ The image must already be indexed. Run lensdb on its folder first if it isn't.
 ./lensdb -web -host 0.0.0.0
 ```
 
-Open `http://localhost:8080` (or your specified port) to search interactively. Each result has a "Find Similar" button.
+Open `http://localhost:8080` (or your specified port) to search interactively. Each result has a "Find Similar" button; the matches are listed below the selected image.
 
 The server listens on `localhost` only by default. Full-size images are served only for paths that are indexed in the database.
 

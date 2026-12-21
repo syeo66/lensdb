@@ -784,3 +784,30 @@ func TestPhotoIndex(t *testing.T) {
 		t.Errorf("fallback search: %v, %v", results, err)
 	}
 }
+
+func TestSimilarHandlerShowsSelectedImageFirst(t *testing.T) {
+	db, _ := newTestDB(t)
+	dir := t.TempDir() + string(filepath.Separator)
+	for i, name := range []string{"a.jpg", "b.jpg", "c.jpg"} {
+		if err := storeImageDescription(db, dir+name, "text", "test", testEmbedding(i%2), []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	form := url.Values{"path": {dir + "a.jpg"}}
+	req := httptest.NewRequest(http.MethodPost, "/similar", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	makeSimilarHandler(db, "", "", "")(rec, req)
+
+	body := rec.Body.String()
+	if strings.Count(body, `class="result-card`) != 3 {
+		t.Fatalf("want selected image plus 2 matches:\n%s", body)
+	}
+	if strings.Count(body, `class="result-card selected"`) != 1 || !strings.Contains(body[:strings.Index(body, "a.jpg")], `result-card selected`) {
+		t.Errorf("only the selected image should be marked:\n%s", body)
+	}
+	first, others := strings.Index(body, "a.jpg"), strings.Index(body, "b.jpg")
+	if first < 0 || others < 0 || first > others {
+		t.Errorf("selected image should come first:\n%s", body)
+	}
+}
